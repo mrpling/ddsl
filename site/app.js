@@ -13,11 +13,38 @@ const seedGroup = document.getElementById('seed-group');
 const paginationEl = document.getElementById('pagination');
 const prevBtn = document.getElementById('prev-btn');
 const nextBtn = document.getElementById('next-btn');
+const partsToggle = document.getElementById('parts-toggle');
+const partsPanel = document.getElementById('parts-panel');
+const partsHint = document.getElementById('parts-hint');
+const partsDetail = document.getElementById('parts-detail');
+const partsDomainEl = document.getElementById('parts-domain');
+const partsMetaEl = document.getElementById('parts-meta');
+const partsTable = document.getElementById('parts-table');
 
 const MAX_EXPANSION = 1_000_000;
 
 let currentOffset = 0;
 let currentParsed = null;
+// Parts rows for the domains currently shown, parallel to the lines in the
+// results textarea: currentPartsRows[n] belongs to line n + 1.
+let currentPartsRows = null;
+// Whether the rows span more than one expression, so the panel only mentions
+// an expression number when that is actually ambiguous.
+let partsMultiExpression = false;
+// Set once the caret has been placed deliberately. Assigning the textarea's
+// value moves the caret to the end on its own, which is not a user choice.
+let partsLineSelected = false;
+
+// The domains the rows were built for. The results area is editable, so this
+// is checked before showing parts: edited text must not be labelled with the
+// parts of the domain that used to be on that line.
+let currentPartsDomains = null;
+
+function setPartsRows(rows, domains) {
+  currentPartsRows = rows || null;
+  currentPartsDomains = rows ? domains || null : null;
+  partsMultiExpression = !!rows && rows.some(r => r.expression !== 0);
+}
 
 function getLimit() {
   return Math.max(1, parseInt(limitInput.value, 10) || 50);
@@ -25,6 +52,10 @@ function getLimit() {
 
 function getSeed() {
   return sampleToggle.checked ? (parseInt(seedInput.value, 10) || 0) : undefined;
+}
+
+function partsWanted() {
+  return partsToggle.checked;
 }
 
 function updateSeedState() {
@@ -36,8 +67,80 @@ function updateSeedState() {
 sampleToggle.addEventListener('change', updateSeedState);
 updateSeedState();
 
+// Parts change how the document is parsed, so re-run rather than reusing the AST.
+partsToggle.addEventListener('change', () => {
+  if (textarea.value.trim()) {
+    check();
+  } else {
+    hidePartsPanel();
+  }
+});
+
 function hidePagination() {
   paginationEl.hidden = true;
+}
+
+function hidePartsPanel() {
+  partsPanel.hidden = true;
+  partsDetail.hidden = true;
+}
+
+// Show the parts for whichever result line the caret is on. The results area is
+// a textarea, so the caret position is what tells us which domain was clicked.
+function renderParts() {
+  if (!partsWanted() || !currentPartsRows || !resultsEl.value) {
+    hidePartsPanel();
+    return;
+  }
+
+  partsPanel.hidden = false;
+
+  const lineIndex = resultsEl.value.substring(0, resultsEl.selectionStart).split('\n').length - 1;
+  const row = currentPartsRows[lineIndex];
+  const domain = resultsEl.value.split('\n')[lineIndex];
+
+  const expected = currentPartsDomains && currentPartsDomains[lineIndex];
+  if (!partsLineSelected || !row || !domain || domain !== expected) {
+    partsHint.hidden = false;
+    partsDetail.hidden = true;
+    return;
+  }
+
+  partsHint.hidden = true;
+  partsDetail.hidden = false;
+  partsDomainEl.textContent = domain;
+  partsMetaEl.textContent = partsMultiExpression ? `expression ${row.expression + 1}` : '';
+
+  partsTable.replaceChildren();
+
+  if (row.parts.length === 0) {
+    partsMetaEl.textContent = 'no parts - entirely literal text';
+    return;
+  }
+
+  const headRow = document.createElement('tr');
+  const bodyRow = document.createElement('tr');
+
+  for (const part of row.parts) {
+    const th = document.createElement('th');
+    th.textContent = part.label;
+    headRow.appendChild(th);
+
+    const td = document.createElement('td');
+    if (part.value === '') {
+      td.textContent = '(empty)';
+      td.className = 'is-empty';
+    } else {
+      td.textContent = part.value;
+    }
+    bodyRow.appendChild(td);
+  }
+
+  const thead = document.createElement('thead');
+  thead.appendChild(headRow);
+  const tbody = document.createElement('tbody');
+  tbody.appendChild(bodyRow);
+  partsTable.append(thead, tbody);
 }
 
 function updatePagination(truncated) {
@@ -59,6 +162,8 @@ function showError(message) {
   copyBtn.hidden = true;
   lineStatusEl.textContent = '';
   hidePagination();
+  setPartsRows(null);
+  hidePartsPanel();
 }
 
 function clearError() {
@@ -83,6 +188,8 @@ function displayResults(domains, total, cap = null, seed = undefined, offset = 0
   countEl.textContent = countText;
   countEl.classList.add('has-results');
   copyBtn.hidden = domains.length === 0;
+  partsLineSelected = false;
+  renderParts();
 }
 
 // Detect if input is document mode (has variables, comments, or multiple expressions)
@@ -97,7 +204,8 @@ function isDocumentMode(input) {
 function getExpansionSize(raw) {
   if (isDocumentMode(raw)) {
     const { lines, lineNumbers } = DDSL.prepareDocument(raw);
-    const doc = DDSL.parseDocument(lines, lineNumbers);
+    // preserveVarRefs makes parts report @name labels instead of positions.
+    const doc = DDSL.parseDocument(lines, lineNumbers, { preserveVarRefs: partsWanted() });
     return { size: DDSL.documentExpansionSize(doc), mode: 'document', doc };
   } else {
     const expression = DDSL.prepare(raw);
@@ -114,6 +222,8 @@ function showLargeSizeWarning(size) {
   copyBtn.hidden = true;
   lineStatusEl.textContent = '';
   hidePagination();
+  setPartsRows(null);
+  hidePartsPanel();
 }
 
 function runCheck() {
@@ -123,12 +233,14 @@ function runCheck() {
   const seed = getSeed();
   const previewOpts = { offset: currentOffset };
   if (seed !== undefined) previewOpts.seed = seed;
+  if (partsWanted()) previewOpts.parts = true;
 
   try {
     const result = mode === 'document'
       ? DDSL.previewDocument(doc, limit, previewOpts)
       : DDSL.preview(ast, limit, previewOpts);
 
+    setPartsRows(result.parts, result.domains);
     displayResults(result.domains, result.total, limit, result.seed, currentOffset);
     updatePagination(result.truncated);
   } catch (err) {
@@ -197,9 +309,19 @@ function expandAll(bypassLimit = false) {
       }
     }
 
-    const domains = parsed.mode === 'document'
-      ? DDSL.expandDocument(parsed.doc, { maxExpansion: Infinity })
-      : DDSL.expand(parsed.ast, { maxExpansion: Infinity });
+    let domains;
+    if (partsWanted()) {
+      const rows = parsed.mode === 'document'
+        ? DDSL.expandDocumentWithParts(parsed.doc, { maxExpansion: Infinity })
+        : DDSL.expandWithParts(parsed.ast, { maxExpansion: Infinity });
+      domains = rows.map(r => r.domain);
+      setPartsRows(rows, domains);
+    } else {
+      domains = parsed.mode === 'document'
+        ? DDSL.expandDocument(parsed.doc, { maxExpansion: Infinity })
+        : DDSL.expand(parsed.ast, { maxExpansion: Infinity });
+      setPartsRows(null);
+    }
 
     displayResults(domains, domains.length, null);
     hidePagination();
@@ -264,6 +386,8 @@ function updateLineStatus() {
   }
 
   updateCopyButton();
+  partsLineSelected = true;
+  renderParts();
 }
 
 function updateCopyButton() {

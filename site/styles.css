@@ -266,6 +266,73 @@ textarea::placeholder {
   font-family: var(--font-mono);
 }
 
+.parts-panel {
+  margin-top: 0.75rem;
+  padding: 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.parts-hint,
+.parts-empty {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.parts-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.6rem;
+}
+
+.parts-domain {
+  font-family: var(--font-mono);
+  font-size: 0.9rem;
+  color: var(--text);
+}
+
+.parts-meta {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.parts-table-wrap {
+  overflow-x: auto;
+}
+
+.parts-table {
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+}
+
+.parts-table th,
+.parts-table td {
+  border: 1px solid var(--border);
+  padding: 0.3rem 0.6rem;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.parts-table th {
+  color: var(--primary);
+  font-weight: 500;
+  background: var(--bg);
+}
+
+.parts-table td {
+  color: var(--text);
+}
+
+.parts-table td.is-empty {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
 .syntax-help {
   background: var(--surface);
   border: 1px solid var(--border);
