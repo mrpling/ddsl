@@ -1,4 +1,4 @@
-# DDSL v0.4.3
+# DDSL v0.5.0
 
 A declarative language for describing sets of domain names using structural patterns.
 
@@ -73,9 +73,11 @@ import { parse } from 'ddsl';
 const ast = parse('car(s)?.com');
 ```
 
-### `parseDocument(lines, lineNumbers?)`
+### `parseDocument(lines, lineNumbers?, options?)`
 
 Parse prepared document lines into a document AST. The optional `lineNumbers` array (parallel to `lines`) maps each line to its original source line number. When provided, `ParseError.line` reflects the actual source line rather than the preprocessed index - useful for highlighting errors in an editor.
+
+Pass `{ preserveVarRefs: true }` to keep variable references in the AST as `varref` nodes instead of substituting their text before parsing. This is what the parts API needs in order to label a part `@tlds` rather than `$2`. It is off by default, so existing callers get an identical AST.
 
 ```ts
 import { parseDocument, prepareDocument } from 'ddsl';
@@ -87,6 +89,9 @@ const doc = parseDocument(lines);
 // With accurate line numbers in errors
 const { lines, lineNumbers } = prepareDocument(input);
 const doc = parseDocument(lines, lineNumbers);
+
+// Keeping variable references, for parts reporting
+const doc = parseDocument(lines, lineNumbers, { preserveVarRefs: true });
 ```
 
 ### `expand(ast, options?)`
@@ -151,6 +156,59 @@ const result = previewDocument(doc, 100);
 // Deterministic sampling across all expressions
 const sampled = previewDocument(doc, 100, { seed: 42 });
 // { domains: [...], total: number, truncated: true, seed: 42 }
+```
+
+### `expandWithParts(ast, options?)` / `expandDocumentWithParts(doc, options?)`
+
+Like `expand`/`expandDocument`, but each result also reports which value every part of the
+pattern contributed. Returns `{ domain, expression, parts }[]`, where `parts` is
+`{ label, value }[]`. `expression` is the index of the document line that produced the
+domain, and is always `0` for the single-expression form.
+
+A **part** is a top-level element of a label that is not a plain literal. Plain literals
+never vary, so they are neither reported nor numbered. Everything else is a part, numbered
+left to right across the whole domain; dots are separators, not elements, so they take no
+number. Parts are labelled `$1`, `$2`, ... by position, or `@name` when written as a
+variable reference - `@name~2`, `@name~3` on reuse, so that adding a second use never
+renames an existing column. An absent optional reports an empty value.
+
+Pass `{ preserveVarRefs: true }` to `parseDocument` to get `@name` labels; without it the
+references are substituted before parsing and the parts fall back to positional labels.
+
+```ts
+import { prepareDocument, parseDocument, expandDocumentWithParts } from 'ddsl';
+
+const { lines, lineNumbers } = prepareDocument(`
+  @adj = {fast,smart}
+  @nouns = {flow,hub}
+  @adj@nouns[0-9].{com,ai}
+`);
+const doc = parseDocument(lines, lineNumbers, { preserveVarRefs: true });
+
+expandDocumentWithParts(doc).find(r => r.domain === 'fastflow7.ai');
+// {
+//   domain: 'fastflow7.ai',
+//   expression: 0,
+//   parts: [
+//     { label: '@adj',   value: 'fast' },
+//     { label: '@nouns', value: 'flow' },
+//     { label: '$3',     value: '7' },
+//     { label: '$4',     value: 'ai' },
+//   ],
+// }
+```
+
+Duplicates are removed as usual, within an expression and across a document. The first
+occurrence of a domain wins and its parts are the ones reported.
+
+`preview` and `previewDocument` take `{ parts: true }` for the same information, returned as
+`PreviewResult.parts` - an array parallel to `domains`, each entry `{ expression, parts }`.
+It works with `offset` and with `seed`:
+
+```ts
+const r = preview(parse('[a-z]{2}[0-9].com'), 10, { seed: 42, parts: true });
+r.domains[0];          // 'pq8.com'
+r.parts[0].parts;      // [{ label: '$1', value: 'pq' }, { label: '$2', value: '8' }]
 ```
 
 ### `expansionSize(ast)`
@@ -225,8 +283,9 @@ preview(ast, 50, { seed: 42, offset: 50 }); // page 2 of a seeded sample
 | `maxExpansion` | `number` | `1,000,000` | Maximum domains to produce. Throws `ExpansionError` if exceeded. Set to `Infinity` to disable. |
 | `seed` | `number` | - | Seed for deterministic sampling in `preview`/`previewDocument`. When set, results are sampled from across the expansion space rather than taken from the prefix. The same seed always produces the same sample. |
 | `offset` | `number` | `0` | Number of results to skip. Use with a fixed `limit` to paginate: page N starts at `offset = N * limit`. Works with or without `seed`. Returned in `PreviewResult.offset`. |
+| `parts` | `boolean` | `false` | Report which value each part of the pattern contributed, in `PreviewResult.parts`. Read by `preview`/`previewDocument`; `expand`/`expandDocument` return `string[]`, so they have `expandWithParts`/`expandDocumentWithParts` instead. |
 
-## DDSL v0.4.3 Syntax
+## DDSL v0.5.0 Syntax
 
 | Element | Example | Description |
 |---|---|---|
@@ -274,11 +333,11 @@ cdn.@env.example.@tlds
 
 ## Stability / Versioning
 
-Spec-first: behavior follows spec.md, DDSL v0.4.3 may change; breaking changes will be noted in CHANGELOG.md
+Spec-first: behavior follows spec.md, DDSL v0.5.0 may change; breaking changes will be noted in CHANGELOG.md
 
 ## Specification
 
-Full specification, [DDSL v0.4.3 spec](https://github.com/mrpling/ddsl/blob/main/spec.md) 
+Full specification, [DDSL v0.5.0 spec](https://github.com/mrpling/ddsl/blob/main/spec.md) 
 
 The reference implementation is available at [ddsl.app](https://ddsl.app).
 

@@ -45,6 +45,34 @@ export interface ExpandOptions {
    * or without a seed to paginate through the prefix ordering.
    */
   offset?: number;
+  /**
+   * Also report which value each part of the pattern contributed to each
+   * domain. Only `preview` and `previewDocument` read this; `expand` and
+   * `expandDocument` return `string[]`, so they have `*WithParts` variants.
+   */
+  parts?: boolean;
+}
+
+/** One part of a pattern and the value it took for a given domain. */
+export interface DomainPart {
+  /** `$1` for a positional part, `@name` for a variable (`@name~2` on reuse). */
+  label: string;
+  /** The full string this element produced; `''` for an absent optional. */
+  value: string;
+}
+
+/** The parts behind one previewed domain, parallel to PreviewResult.domains. */
+export interface PartsRow {
+  /** Index of the expression (document line) that produced the domain. */
+  expression: number;
+  parts: DomainPart[];
+}
+
+/** A domain together with the parts that built it. */
+export interface DomainWithParts {
+  domain: string;
+  expression: number;
+  parts: DomainPart[];
 }
 
 export interface PreviewResult {
@@ -58,6 +86,8 @@ export interface PreviewResult {
   seed?: number;
   /** The offset used, if any */
   offset?: number;
+  /** Parts per domain, parallel to `domains`; only set when `parts: true` */
+  parts?: PartsRow[];
 }
 
 // Variable storage for expansion
@@ -71,6 +101,7 @@ export function setVariables(variables: VariableDefNode[]): void {
   for (const v of variables) {
     variableMap.set(v.name, v.elements);
   }
+  resetSizeCaches();
 }
 
 /**
@@ -78,6 +109,19 @@ export function setVariables(variables: VariableDefNode[]): void {
  */
 export function clearVariables(): void {
   variableMap = new Map();
+  resetSizeCaches();
+}
+
+// Sizes are pure functions of the AST, except for varref lookups, which depend
+// on variableMap - so the caches are dropped whenever that changes.
+let seqSizeCache = new WeakMap<ElementNode[], number>();
+let elementSizeCache = new WeakMap<ElementNode, number>();
+let primarySizeCache = new WeakMap<PrimaryNode, number>();
+
+function resetSizeCaches(): void {
+  seqSizeCache = new WeakMap();
+  elementSizeCache = new WeakMap();
+  primarySizeCache = new WeakMap();
 }
 
 /**
@@ -133,30 +177,45 @@ function labelExpansionSize(label: LabelNode): number {
 }
 
 function sequenceExpansionSize(elements: ElementNode[]): number {
+  const cached = seqSizeCache.get(elements);
+  if (cached !== undefined) return cached;
+
   let size = 1;
 
   for (const element of elements) {
     size *= elementExpansionSize(element);
 
     if (!Number.isFinite(size) || size > Number.MAX_SAFE_INTEGER) {
+      seqSizeCache.set(elements, Infinity);
       return Infinity;
     }
   }
 
+  seqSizeCache.set(elements, size);
   return size;
 }
 
 function elementExpansionSize(element: ElementNode): number {
+  const cached = elementSizeCache.get(element);
+  if (cached !== undefined) return cached;
+
   const primarySize = primaryExpansionSize(element.primary);
+  const size = element.optional ? primarySize + 1 : primarySize;
 
-  if (element.optional) {
-    return primarySize + 1;
-  }
-
-  return primarySize;
+  elementSizeCache.set(element, size);
+  return size;
 }
 
 function primaryExpansionSize(primary: PrimaryNode): number {
+  const cached = primarySizeCache.get(primary);
+  if (cached !== undefined) return cached;
+
+  const size = computePrimaryExpansionSize(primary);
+  primarySizeCache.set(primary, size);
+  return size;
+}
+
+function computePrimaryExpansionSize(primary: PrimaryNode): number {
   switch (primary.type) {
     case 'literal':
       return 1;
@@ -274,6 +333,7 @@ export function preview(ast: DomainNode, limit: number, options?: ExpandOptions)
   const maxExpansion = options?.maxExpansion ?? DEFAULT_MAX_EXPANSION;
   const seed = options?.seed;
   const offset = options?.offset ?? 0;
+  const wantParts = options?.parts === true;
   const total = expansionSize(ast);
 
   if (maxExpansion > 0 && maxExpansion !== Infinity && total > maxExpansion) {
@@ -284,29 +344,63 @@ export function preview(ast: DomainNode, limit: number, options?: ExpandOptions)
   }
 
   const atIndex = (idx: number) => domainAtIndex(ast, idx);
+  const plan = wantParts ? buildPartPlan(ast) : [];
+  const rowAt = (idx: number): PartsRow => ({
+    expression: 0,
+    parts: toParts(plan, domainValuesAtIndex(ast, idx)),
+  });
 
   if (seed !== undefined && total > limit && Number.isFinite(total)) {
-    const domains = sampleFromSpace(total, limit, seed, atIndex, offset);
-    const result: PreviewResult = { domains, total, truncated: true, seed };
+    const picked = sampleFromSpace(total, limit, seed, atIndex, offset);
+    const result: PreviewResult = {
+      domains: picked.map(p => p.domain),
+      total,
+      truncated: true,
+      seed,
+    };
     if (offset > 0) result.offset = offset;
+    if (wantParts) result.parts = picked.map(p => rowAt(p.index));
     return result;
   }
 
   if (offset > 0) {
     const seen = new Set<string>();
+    const rows: PartsRow[] = [];
     for (let i = offset; i < offset + limit && i < total; i++) {
-      seen.add(atIndex(i));
+      const domain = atIndex(i);
+      if (seen.has(domain)) continue;
+      seen.add(domain);
+      if (wantParts) rows.push(rowAt(i));
     }
-    return {
+    const result: PreviewResult = {
       domains: [...seen],
       total,
       truncated: offset + limit < total,
       offset,
     };
+    if (wantParts) result.parts = rows;
+    return result;
+  }
+
+  const seen = new Set<string>();
+
+  if (wantParts) {
+    const rows: PartsRow[] = [];
+    for (const { domain, values } of enumerateWithValues(ast)) {
+      if (seen.has(domain)) continue;
+      seen.add(domain);
+      rows.push({ expression: 0, parts: toParts(plan, values) });
+      if (seen.size > limit) break;
+    }
+    return {
+      domains: [...seen].slice(0, limit),
+      total,
+      truncated: seen.size > limit,
+      parts: rows.slice(0, limit),
+    };
   }
 
   const labelSets = ast.labels.map(expandLabel);
-  const seen = new Set<string>();
   for (const combo of cartesianProductGen(labelSets)) {
     seen.add(combo.join('.'));
     if (seen.size > limit) break;
@@ -332,6 +426,7 @@ export function previewDocument(doc: DocumentNode, limit: number, options?: Expa
   const maxExpansion = options?.maxExpansion ?? DEFAULT_MAX_EXPANSION;
   const seed = options?.seed;
   const offset = options?.offset ?? 0;
+  const wantParts = options?.parts === true;
 
   setVariables(doc.variables);
 
@@ -350,54 +445,87 @@ export function previewDocument(doc: DocumentNode, limit: number, options?: Expa
 
     if (useSeeded || useOffset) {
       const exprSizes = doc.expressions.map(expansionSize);
-      const atIndex = (idx: number): string => {
+      // Map a document-wide index onto the expression that owns it.
+      const locate = (idx: number): { expression: number; local: number } => {
         let remaining = idx;
         for (let i = 0; i < doc.expressions.length; i++) {
-          if (remaining < exprSizes[i]) {
-            return domainAtIndex(doc.expressions[i], remaining);
-          }
+          if (remaining < exprSizes[i]) return { expression: i, local: remaining };
           remaining -= exprSizes[i];
         }
-        return '';
+        return { expression: -1, local: 0 };
+      };
+      const atIndex = (idx: number): string => {
+        const { expression, local } = locate(idx);
+        return expression === -1 ? '' : domainAtIndex(doc.expressions[expression], local);
+      };
+      const plans = wantParts ? doc.expressions.map(buildPartPlan) : [];
+      const rowAt = (idx: number): PartsRow => {
+        const { expression, local } = locate(idx);
+        if (expression === -1) return { expression: -1, parts: [] };
+        return {
+          expression,
+          parts: toParts(plans[expression], domainValuesAtIndex(doc.expressions[expression], local)),
+        };
       };
 
       if (useSeeded) {
-        const domains = sampleFromSpace(total, limit, seed!, atIndex, offset);
-        const result: PreviewResult = { domains, total, truncated: true, seed };
+        const picked = sampleFromSpace(total, limit, seed!, atIndex, offset);
+        const result: PreviewResult = {
+          domains: picked.map(p => p.domain),
+          total,
+          truncated: true,
+          seed,
+        };
         if (offset > 0) result.offset = offset;
+        if (wantParts) result.parts = picked.map(p => rowAt(p.index));
         return result;
       }
 
       // Unseeded offset pagination
       const seen = new Set<string>();
+      const rows: PartsRow[] = [];
       for (let i = offset; i < offset + limit && i < total; i++) {
-        seen.add(atIndex(i));
+        const domain = atIndex(i);
+        if (seen.has(domain)) continue;
+        seen.add(domain);
+        if (wantParts) rows.push(rowAt(i));
       }
-      return {
+      const result: PreviewResult = {
         domains: [...seen],
         total,
         truncated: offset + limit < total,
         offset,
       };
+      if (wantParts) result.parts = rows;
+      return result;
     }
 
     const allDomains = new Set<string>();
+    const rows: PartsRow[] = [];
 
-    for (const expr of doc.expressions) {
-      const result = preview(expr, limit + 1, { maxExpansion: Infinity });
-      for (const d of result.domains) {
-        allDomains.add(d);
+    for (let i = 0; i < doc.expressions.length; i++) {
+      const result = preview(doc.expressions[i], limit + 1, {
+        maxExpansion: Infinity,
+        parts: wantParts,
+      });
+      for (let k = 0; k < result.domains.length; k++) {
+        const domain = result.domains[k];
+        if (allDomains.has(domain)) continue;
+        allDomains.add(domain);
+        if (wantParts) rows.push({ expression: i, parts: result.parts![k].parts });
       }
       if (allDomains.size > limit) break;
     }
 
     const truncated = allDomains.size > limit;
 
-    return {
+    const result: PreviewResult = {
       domains: [...allDomains].slice(0, limit),
       total,
       truncated,
     };
+    if (wantParts) result.parts = rows.slice(0, limit);
+    return result;
   } finally {
     clearVariables();
   }
@@ -418,23 +546,21 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-// Suffix products: sp[i] = sizes[i] × sizes[i+1] × … × sizes[n-1], sp[n] = 1.
-// Used to decompose a flat index into per-component indices for Cartesian products.
-function suffixProducts(sizes: number[]): number[] {
-  const sp = new Array<number>(sizes.length + 1);
-  sp[sizes.length] = 1;
-  for (let i = sizes.length - 1; i >= 0; i--) {
-    sp[i] = sp[i + 1] * sizes[i];
-  }
-  return sp;
-}
-
+// A flat index is a mixed-radix number over the component sizes. Walking the
+// components right to left peels off one digit at a time, which avoids
+// building a sizes array and a suffix-product array on every call - these are
+// the hottest functions in the index-decode path.
 function domainAtIndex(ast: DomainNode, index: number): string {
-  const sizes = ast.labels.map(labelExpansionSize);
-  const sp = suffixProducts(sizes);
-  const parts: string[] = [];
-  for (let i = 0; i < sizes.length; i++) {
-    parts.push(labelAtIndex(ast.labels[i], Math.floor(index / sp[i + 1]) % sizes[i]));
+  const labels = ast.labels;
+  const n = labels.length;
+  if (n === 1) return labelAtIndex(labels[0], index % labelExpansionSize(labels[0]));
+
+  const parts = new Array<string>(n);
+  let remaining = index;
+  for (let i = n - 1; i >= 0; i--) {
+    const size = labelExpansionSize(labels[i]);
+    parts[i] = labelAtIndex(labels[i], remaining % size);
+    remaining = Math.floor(remaining / size);
   }
   return parts.join('.');
 }
@@ -444,14 +570,18 @@ function labelAtIndex(label: LabelNode, index: number): string {
 }
 
 function sequenceAtIndex(elements: ElementNode[], index: number): string {
-  if (elements.length === 0) return '';
-  const sizes = elements.map(elementExpansionSize);
-  const sp = suffixProducts(sizes);
-  let result = '';
-  for (let i = 0; i < elements.length; i++) {
-    result += elementAtIndex(elements[i], Math.floor(index / sp[i + 1]) % sizes[i]);
+  const n = elements.length;
+  if (n === 0) return '';
+  if (n === 1) return elementAtIndex(elements[0], index % elementExpansionSize(elements[0]));
+
+  const parts = new Array<string>(n);
+  let remaining = index;
+  for (let i = n - 1; i >= 0; i--) {
+    const size = elementExpansionSize(elements[i]);
+    parts[i] = elementAtIndex(elements[i], remaining % size);
+    remaining = Math.floor(remaining / size);
   }
-  return result;
+  return parts.join('');
 }
 
 function elementAtIndex(element: ElementNode, index: number): string {
@@ -543,7 +673,7 @@ function sampleFromSpace(
   seed: number,
   atIndex: (idx: number) => string,
   offset: number = 0,
-): string[] {
+): Array<{ domain: string; index: number }> {
   const rng = mulberry32(seed);
   const seen = new Set<string>();
   // Skip past the first `offset` unique results.
@@ -551,17 +681,190 @@ function sampleFromSpace(
   for (let attempt = 0; attempt < skipAttempts && seen.size < offset; attempt++) {
     seen.add(atIndex(Math.floor(rng() * total)));
   }
-  // Collect the next `limit` unique results.
-  const page: string[] = [];
+  // Collect the next `limit` unique results, keeping the index each came from
+  // so parts can be decoded for it.
+  const page: Array<{ domain: string; index: number }> = [];
   const collectAttempts = limit * 3;
   for (let attempt = 0; attempt < collectAttempts && page.length < limit; attempt++) {
-    const domain = atIndex(Math.floor(rng() * total));
+    const index = Math.floor(rng() * total);
+    const domain = atIndex(index);
     if (!seen.has(domain)) {
       seen.add(domain);
-      page.push(domain);
+      page.push({ domain, index });
     }
   }
   return page;
+}
+
+// ---------------------------------------------------------------------------
+// Parts
+// ---------------------------------------------------------------------------
+
+/** Where a part sits in the AST, and the label it reports under. */
+interface PartPlanEntry {
+  labelIndex: number;
+  elementIndex: number;
+  label: string;
+}
+
+/**
+ * Work out which top-level elements of an expression are parts, and what each
+ * one is called. Depends only on the AST, so it is computed once per
+ * expression and reused for every domain.
+ *
+ * A plain literal (a `literal` node that is not optional) never varies, so it
+ * is not a part and takes no number. Everything else is a part, numbered left
+ * to right across the whole domain; dots are separators, not elements, so they
+ * take no number. A variable reference reports as `@name`, and `@name~2`,
+ * `@name~3` on reuse - the first use stays bare so that adding a second use
+ * never renames an existing column.
+ */
+function buildPartPlan(ast: DomainNode): PartPlanEntry[] {
+  const plan: PartPlanEntry[] = [];
+  const varUses = new Map<string, number>();
+  let partNumber = 0;
+
+  ast.labels.forEach((label, labelIndex) => {
+    label.elements.forEach((element, elementIndex) => {
+      const primary = element.primary;
+      if (primary.type === 'literal' && !element.optional) return;
+
+      partNumber++;
+      let label_: string;
+      if (primary.type === 'varref') {
+        const uses = (varUses.get(primary.name) ?? 0) + 1;
+        varUses.set(primary.name, uses);
+        label_ = uses === 1 ? `@${primary.name}` : `@${primary.name}~${uses}`;
+      } else {
+        label_ = `$${partNumber}`;
+      }
+
+      plan.push({ labelIndex, elementIndex, label: label_ });
+    });
+  });
+
+  return plan;
+}
+
+/** Pair a part plan with the per-element values one domain was built from. */
+function toParts(plan: PartPlanEntry[], values: string[][]): DomainPart[] {
+  return plan.map(entry => ({
+    label: entry.label,
+    value: values[entry.labelIndex][entry.elementIndex],
+  }));
+}
+
+/**
+ * Cartesian-product path, keeping each top-level element's value instead of
+ * concatenating it away. Used by the *WithParts expanders and by preview with
+ * no offset or seed.
+ */
+function* enumerateWithValues(ast: DomainNode): Generator<{ domain: string; values: string[][] }> {
+  const labelCombos = ast.labels.map(label => cartesianProduct(label.elements.map(expandElement)));
+
+  for (const combo of cartesianProductGen(labelCombos)) {
+    yield { domain: combo.map(values => values.join('')).join('.'), values: combo };
+  }
+}
+
+/**
+ * Index-decode path, keeping each top-level element's value. Mirrors
+ * domainAtIndex; kept separate so the plain decode stays allocation-free.
+ */
+function domainValuesAtIndex(ast: DomainNode, index: number): string[][] {
+  const labels = ast.labels;
+  const perLabel = new Array<string[]>(labels.length);
+  let remaining = index;
+  for (let i = labels.length - 1; i >= 0; i--) {
+    const size = labelExpansionSize(labels[i]);
+    perLabel[i] = sequenceValuesAtIndex(labels[i].elements, remaining % size);
+    remaining = Math.floor(remaining / size);
+  }
+  return perLabel;
+}
+
+function sequenceValuesAtIndex(elements: ElementNode[], index: number): string[] {
+  const values = new Array<string>(elements.length);
+  let remaining = index;
+  for (let i = elements.length - 1; i >= 0; i--) {
+    const size = elementExpansionSize(elements[i]);
+    values[i] = elementAtIndex(elements[i], remaining % size);
+    remaining = Math.floor(remaining / size);
+  }
+  return values;
+}
+
+/**
+ * Expand an expression into every domain plus the parts that built it.
+ * Duplicates are removed; the first occurrence of a domain wins and its parts
+ * are the ones reported.
+ */
+export function expandWithParts(ast: DomainNode, options?: ExpandOptions): DomainWithParts[] {
+  const maxExpansion = options?.maxExpansion ?? DEFAULT_MAX_EXPANSION;
+
+  if (maxExpansion > 0 && maxExpansion !== Infinity) {
+    const size = expansionSize(ast);
+    if (size > maxExpansion) {
+      throw new ExpansionError(
+        `Expression would expand to ${size.toLocaleString()} domains, ` +
+        `which exceeds the limit of ${maxExpansion.toLocaleString()}`,
+      );
+    }
+  }
+
+  const plan = buildPartPlan(ast);
+  const seen = new Set<string>();
+  const results: DomainWithParts[] = [];
+
+  for (const { domain, values } of enumerateWithValues(ast)) {
+    if (seen.has(domain)) continue;
+    seen.add(domain);
+    results.push({ domain, expression: 0, parts: toParts(plan, values) });
+  }
+
+  return results;
+}
+
+/**
+ * Expand a document into every domain plus the parts that built it, with the
+ * index of the expression each came from. First occurrence wins across the
+ * whole document.
+ */
+export function expandDocumentWithParts(
+  doc: DocumentNode,
+  options?: ExpandOptions,
+): DomainWithParts[] {
+  const maxExpansion = options?.maxExpansion ?? DEFAULT_MAX_EXPANSION;
+
+  setVariables(doc.variables);
+
+  try {
+    if (maxExpansion > 0 && maxExpansion !== Infinity) {
+      const size = calcDocumentSize(doc);
+      if (size > maxExpansion) {
+        throw new ExpansionError(
+          `Document would expand to ${size.toLocaleString()} domains, ` +
+          `which exceeds the limit of ${maxExpansion.toLocaleString()}`,
+        );
+      }
+    }
+
+    const seen = new Set<string>();
+    const results: DomainWithParts[] = [];
+
+    for (let i = 0; i < doc.expressions.length; i++) {
+      const plan = buildPartPlan(doc.expressions[i]);
+      for (const { domain, values } of enumerateWithValues(doc.expressions[i])) {
+        if (seen.has(domain)) continue;
+        seen.add(domain);
+        results.push({ domain, expression: i, parts: toParts(plan, values) });
+      }
+    }
+
+    return results;
+  } finally {
+    clearVariables();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -682,13 +985,13 @@ function expandGroupFixed(strings: string[], repetition: number): string[] {
   return results;
 }
 
-function cartesianProduct(sets: string[][]): string[][] {
+function cartesianProduct<T>(sets: T[][]): T[][] {
   if (sets.length === 0) return [[]];
 
-  let result: string[][] = [[]];
+  let result: T[][] = [[]];
 
   for (const set of sets) {
-    const next: string[][] = [];
+    const next: T[][] = [];
     for (const existing of result) {
       for (const item of set) {
         next.push([...existing, item]);
@@ -719,7 +1022,7 @@ function cartesianProductCapped(sets: string[][], limit: number): string[][] {
   return result;
 }
 
-function* cartesianProductGen(sets: string[][]): Generator<string[]> {
+function* cartesianProductGen<T>(sets: T[][]): Generator<T[]> {
   if (sets.length === 0) {
     yield [];
     return;

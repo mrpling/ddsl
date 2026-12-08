@@ -29,6 +29,8 @@ var DDSL = (() => {
     documentExpansionSize: () => documentExpansionSize,
     expand: () => expand,
     expandDocument: () => expandDocument,
+    expandDocumentWithParts: () => expandDocumentWithParts,
+    expandWithParts: () => expandWithParts,
     expansionSize: () => expansionSize,
     parse: () => parse,
     parseDocument: () => parseDocument,
@@ -110,17 +112,21 @@ var DDSL = (() => {
     });
     return { lines, lineNumbers };
   }
-  function canProduceEmpty(elements) {
+  function canProduceEmpty(elements, varElements) {
     return elements.every((el) => {
       if (el.optional) return true;
       const p = el.primary;
       if (p.type === "charclass" && p.repetitionMin === 0) return true;
       if (p.type === "group") {
         if (p.repetitionMin === 0) return true;
-        return canProduceEmpty(p.elements);
+        return canProduceEmpty(p.elements, varElements);
       }
       if (p.type === "alternation") {
-        return p.options.some((opt) => canProduceEmpty(opt));
+        return p.options.some((opt) => canProduceEmpty(opt, varElements));
+      }
+      if (p.type === "varref") {
+        const target = varElements.get(p.name);
+        return target !== void 0 && canProduceEmpty(target, varElements);
       }
       return false;
     });
@@ -150,10 +156,12 @@ var DDSL = (() => {
     }
     return result;
   }
-  function parseDocument(lines, lineNumbers) {
+  function parseDocument(lines, lineNumbers, options) {
+    const preserve = options?.preserveVarRefs === true;
     const variables = [];
     const expressions = [];
     const varStrings = /* @__PURE__ */ new Map();
+    const varElements = /* @__PURE__ */ new Map();
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       let positionOffset = 0;
@@ -161,8 +169,8 @@ var DDSL = (() => {
         if (line.startsWith("@")) {
           const eqIdx = line.indexOf("=");
           if (eqIdx === -1) {
-            const substituted = substituteVariables(line, varStrings);
-            const domain = parseExpression(substituted, /* @__PURE__ */ new Map());
+            const source = preserve ? line : substituteVariables(line, varStrings);
+            const domain = parseExpression(source, varElements);
             expressions.push(domain);
           } else {
             const name = line.slice(1, eqIdx).trim().toLowerCase();
@@ -178,17 +186,20 @@ var DDSL = (() => {
             if (varStrings.has(name)) {
               throw new ParseError(`Variable @${name} is already defined`, 0);
             }
-            const substituted = substituteVariables(value, varStrings);
-            if (substituted.length === 0) {
+            const source = preserve ? value : substituteVariables(value, varStrings);
+            if (source.length === 0) {
               throw new ParseError("Empty variable definition", 0);
             }
-            const elements = parseSequenceString(substituted, /* @__PURE__ */ new Map());
-            varStrings.set(name, substituted);
+            const elements = parseSequenceString(source, varElements);
+            varStrings.set(name, source);
+            if (preserve) {
+              varElements.set(name, elements);
+            }
             variables.push({ type: "vardef", name, elements });
           }
         } else {
-          const substituted = substituteVariables(line, varStrings);
-          const domain = parseExpression(substituted, /* @__PURE__ */ new Map());
+          const source = preserve ? line : substituteVariables(line, varStrings);
+          const domain = parseExpression(source, varElements);
           expressions.push(domain);
         }
       } catch (e) {
@@ -539,7 +550,7 @@ var DDSL = (() => {
       if (elements.length === 0) {
         throw new ParseError("Empty label", startPos);
       }
-      if (canProduceEmpty(elements)) {
+      if (canProduceEmpty(elements, varMap)) {
         throw new ParseError(
           "Label must produce at least one character in every expansion branch",
           startPos
@@ -831,9 +842,19 @@ var DDSL = (() => {
     for (const v of variables) {
       variableMap.set(v.name, v.elements);
     }
+    resetSizeCaches();
   }
   function clearVariables() {
     variableMap = /* @__PURE__ */ new Map();
+    resetSizeCaches();
+  }
+  var seqSizeCache = /* @__PURE__ */ new WeakMap();
+  var elementSizeCache = /* @__PURE__ */ new WeakMap();
+  var primarySizeCache = /* @__PURE__ */ new WeakMap();
+  function resetSizeCaches() {
+    seqSizeCache = /* @__PURE__ */ new WeakMap();
+    elementSizeCache = /* @__PURE__ */ new WeakMap();
+    primarySizeCache = /* @__PURE__ */ new WeakMap();
   }
   function expansionSize(ast) {
     let total = 1;
@@ -869,23 +890,35 @@ var DDSL = (() => {
     return sequenceExpansionSize(label.elements);
   }
   function sequenceExpansionSize(elements) {
+    const cached = seqSizeCache.get(elements);
+    if (cached !== void 0) return cached;
     let size = 1;
     for (const element of elements) {
       size *= elementExpansionSize(element);
       if (!Number.isFinite(size) || size > Number.MAX_SAFE_INTEGER) {
+        seqSizeCache.set(elements, Infinity);
         return Infinity;
       }
     }
+    seqSizeCache.set(elements, size);
     return size;
   }
   function elementExpansionSize(element) {
+    const cached = elementSizeCache.get(element);
+    if (cached !== void 0) return cached;
     const primarySize = primaryExpansionSize(element.primary);
-    if (element.optional) {
-      return primarySize + 1;
-    }
-    return primarySize;
+    const size = element.optional ? primarySize + 1 : primarySize;
+    elementSizeCache.set(element, size);
+    return size;
   }
   function primaryExpansionSize(primary) {
+    const cached = primarySizeCache.get(primary);
+    if (cached !== void 0) return cached;
+    const size = computePrimaryExpansionSize(primary);
+    primarySizeCache.set(primary, size);
+    return size;
+  }
+  function computePrimaryExpansionSize(primary) {
     switch (primary.type) {
       case "literal":
         return 1;
@@ -970,6 +1003,7 @@ var DDSL = (() => {
     const maxExpansion = options?.maxExpansion ?? DEFAULT_MAX_EXPANSION;
     const seed = options?.seed;
     const offset = options?.offset ?? 0;
+    const wantParts = options?.parts === true;
     const total = expansionSize(ast);
     if (maxExpansion > 0 && maxExpansion !== Infinity && total > maxExpansion) {
       throw new ExpansionError(
@@ -977,26 +1011,58 @@ var DDSL = (() => {
       );
     }
     const atIndex = (idx) => domainAtIndex(ast, idx);
+    const plan = wantParts ? buildPartPlan(ast) : [];
+    const rowAt = (idx) => ({
+      expression: 0,
+      parts: toParts(plan, domainValuesAtIndex(ast, idx))
+    });
     if (seed !== void 0 && total > limit && Number.isFinite(total)) {
-      const domains2 = sampleFromSpace(total, limit, seed, atIndex, offset);
-      const result = { domains: domains2, total, truncated: true, seed };
+      const picked = sampleFromSpace(total, limit, seed, atIndex, offset);
+      const result = {
+        domains: picked.map((p) => p.domain),
+        total,
+        truncated: true,
+        seed
+      };
       if (offset > 0) result.offset = offset;
+      if (wantParts) result.parts = picked.map((p) => rowAt(p.index));
       return result;
     }
     if (offset > 0) {
       const seen2 = /* @__PURE__ */ new Set();
+      const rows = [];
       for (let i = offset; i < offset + limit && i < total; i++) {
-        seen2.add(atIndex(i));
+        const domain = atIndex(i);
+        if (seen2.has(domain)) continue;
+        seen2.add(domain);
+        if (wantParts) rows.push(rowAt(i));
       }
-      return {
+      const result = {
         domains: [...seen2],
         total,
         truncated: offset + limit < total,
         offset
       };
+      if (wantParts) result.parts = rows;
+      return result;
+    }
+    const seen = /* @__PURE__ */ new Set();
+    if (wantParts) {
+      const rows = [];
+      for (const { domain, values } of enumerateWithValues(ast)) {
+        if (seen.has(domain)) continue;
+        seen.add(domain);
+        rows.push({ expression: 0, parts: toParts(plan, values) });
+        if (seen.size > limit) break;
+      }
+      return {
+        domains: [...seen].slice(0, limit),
+        total,
+        truncated: seen.size > limit,
+        parts: rows.slice(0, limit)
+      };
     }
     const labelSets = ast.labels.map(expandLabel);
-    const seen = /* @__PURE__ */ new Set();
     for (const combo of cartesianProductGen(labelSets)) {
       seen.add(combo.join("."));
       if (seen.size > limit) break;
@@ -1009,6 +1075,7 @@ var DDSL = (() => {
     const maxExpansion = options?.maxExpansion ?? DEFAULT_MAX_EXPANSION;
     const seed = options?.seed;
     const offset = options?.offset ?? 0;
+    const wantParts = options?.parts === true;
     setVariables(doc.variables);
     try {
       const total = calcDocumentSize(doc);
@@ -1021,47 +1088,79 @@ var DDSL = (() => {
       const useOffset = offset > 0 && Number.isFinite(total);
       if (useSeeded || useOffset) {
         const exprSizes = doc.expressions.map(expansionSize);
-        const atIndex = (idx) => {
+        const locate = (idx) => {
           let remaining = idx;
           for (let i = 0; i < doc.expressions.length; i++) {
-            if (remaining < exprSizes[i]) {
-              return domainAtIndex(doc.expressions[i], remaining);
-            }
+            if (remaining < exprSizes[i]) return { expression: i, local: remaining };
             remaining -= exprSizes[i];
           }
-          return "";
+          return { expression: -1, local: 0 };
+        };
+        const atIndex = (idx) => {
+          const { expression, local } = locate(idx);
+          return expression === -1 ? "" : domainAtIndex(doc.expressions[expression], local);
+        };
+        const plans = wantParts ? doc.expressions.map(buildPartPlan) : [];
+        const rowAt = (idx) => {
+          const { expression, local } = locate(idx);
+          if (expression === -1) return { expression: -1, parts: [] };
+          return {
+            expression,
+            parts: toParts(plans[expression], domainValuesAtIndex(doc.expressions[expression], local))
+          };
         };
         if (useSeeded) {
-          const domains = sampleFromSpace(total, limit, seed, atIndex, offset);
-          const result = { domains, total, truncated: true, seed };
-          if (offset > 0) result.offset = offset;
-          return result;
+          const picked = sampleFromSpace(total, limit, seed, atIndex, offset);
+          const result3 = {
+            domains: picked.map((p) => p.domain),
+            total,
+            truncated: true,
+            seed
+          };
+          if (offset > 0) result3.offset = offset;
+          if (wantParts) result3.parts = picked.map((p) => rowAt(p.index));
+          return result3;
         }
         const seen = /* @__PURE__ */ new Set();
+        const rows2 = [];
         for (let i = offset; i < offset + limit && i < total; i++) {
-          seen.add(atIndex(i));
+          const domain = atIndex(i);
+          if (seen.has(domain)) continue;
+          seen.add(domain);
+          if (wantParts) rows2.push(rowAt(i));
         }
-        return {
+        const result2 = {
           domains: [...seen],
           total,
           truncated: offset + limit < total,
           offset
         };
+        if (wantParts) result2.parts = rows2;
+        return result2;
       }
       const allDomains = /* @__PURE__ */ new Set();
-      for (const expr of doc.expressions) {
-        const result = preview(expr, limit + 1, { maxExpansion: Infinity });
-        for (const d of result.domains) {
-          allDomains.add(d);
+      const rows = [];
+      for (let i = 0; i < doc.expressions.length; i++) {
+        const result2 = preview(doc.expressions[i], limit + 1, {
+          maxExpansion: Infinity,
+          parts: wantParts
+        });
+        for (let k = 0; k < result2.domains.length; k++) {
+          const domain = result2.domains[k];
+          if (allDomains.has(domain)) continue;
+          allDomains.add(domain);
+          if (wantParts) rows.push({ expression: i, parts: result2.parts[k].parts });
         }
         if (allDomains.size > limit) break;
       }
       const truncated = allDomains.size > limit;
-      return {
+      const result = {
         domains: [...allDomains].slice(0, limit),
         total,
         truncated
       };
+      if (wantParts) result.parts = rows.slice(0, limit);
+      return result;
     } finally {
       clearVariables();
     }
@@ -1075,20 +1174,16 @@ var DDSL = (() => {
       return ((t ^ t >>> 14) >>> 0) / 4294967296;
     };
   }
-  function suffixProducts(sizes) {
-    const sp = new Array(sizes.length + 1);
-    sp[sizes.length] = 1;
-    for (let i = sizes.length - 1; i >= 0; i--) {
-      sp[i] = sp[i + 1] * sizes[i];
-    }
-    return sp;
-  }
   function domainAtIndex(ast, index) {
-    const sizes = ast.labels.map(labelExpansionSize);
-    const sp = suffixProducts(sizes);
-    const parts = [];
-    for (let i = 0; i < sizes.length; i++) {
-      parts.push(labelAtIndex(ast.labels[i], Math.floor(index / sp[i + 1]) % sizes[i]));
+    const labels = ast.labels;
+    const n = labels.length;
+    if (n === 1) return labelAtIndex(labels[0], index % labelExpansionSize(labels[0]));
+    const parts = new Array(n);
+    let remaining = index;
+    for (let i = n - 1; i >= 0; i--) {
+      const size = labelExpansionSize(labels[i]);
+      parts[i] = labelAtIndex(labels[i], remaining % size);
+      remaining = Math.floor(remaining / size);
     }
     return parts.join(".");
   }
@@ -1096,14 +1191,17 @@ var DDSL = (() => {
     return sequenceAtIndex(label.elements, index);
   }
   function sequenceAtIndex(elements, index) {
-    if (elements.length === 0) return "";
-    const sizes = elements.map(elementExpansionSize);
-    const sp = suffixProducts(sizes);
-    let result = "";
-    for (let i = 0; i < elements.length; i++) {
-      result += elementAtIndex(elements[i], Math.floor(index / sp[i + 1]) % sizes[i]);
+    const n = elements.length;
+    if (n === 0) return "";
+    if (n === 1) return elementAtIndex(elements[0], index % elementExpansionSize(elements[0]));
+    const parts = new Array(n);
+    let remaining = index;
+    for (let i = n - 1; i >= 0; i--) {
+      const size = elementExpansionSize(elements[i]);
+      parts[i] = elementAtIndex(elements[i], remaining % size);
+      remaining = Math.floor(remaining / size);
     }
-    return result;
+    return parts.join("");
   }
   function elementAtIndex(element, index) {
     if (element.optional) {
@@ -1184,13 +1282,116 @@ var DDSL = (() => {
     const page = [];
     const collectAttempts = limit * 3;
     for (let attempt = 0; attempt < collectAttempts && page.length < limit; attempt++) {
-      const domain = atIndex(Math.floor(rng() * total));
+      const index = Math.floor(rng() * total);
+      const domain = atIndex(index);
       if (!seen.has(domain)) {
         seen.add(domain);
-        page.push(domain);
+        page.push({ domain, index });
       }
     }
     return page;
+  }
+  function buildPartPlan(ast) {
+    const plan = [];
+    const varUses = /* @__PURE__ */ new Map();
+    let partNumber = 0;
+    ast.labels.forEach((label, labelIndex) => {
+      label.elements.forEach((element, elementIndex) => {
+        const primary = element.primary;
+        if (primary.type === "literal" && !element.optional) return;
+        partNumber++;
+        let label_;
+        if (primary.type === "varref") {
+          const uses = (varUses.get(primary.name) ?? 0) + 1;
+          varUses.set(primary.name, uses);
+          label_ = uses === 1 ? `@${primary.name}` : `@${primary.name}~${uses}`;
+        } else {
+          label_ = `$${partNumber}`;
+        }
+        plan.push({ labelIndex, elementIndex, label: label_ });
+      });
+    });
+    return plan;
+  }
+  function toParts(plan, values) {
+    return plan.map((entry) => ({
+      label: entry.label,
+      value: values[entry.labelIndex][entry.elementIndex]
+    }));
+  }
+  function* enumerateWithValues(ast) {
+    const labelCombos = ast.labels.map((label) => cartesianProduct(label.elements.map(expandElement)));
+    for (const combo of cartesianProductGen(labelCombos)) {
+      yield { domain: combo.map((values) => values.join("")).join("."), values: combo };
+    }
+  }
+  function domainValuesAtIndex(ast, index) {
+    const labels = ast.labels;
+    const perLabel = new Array(labels.length);
+    let remaining = index;
+    for (let i = labels.length - 1; i >= 0; i--) {
+      const size = labelExpansionSize(labels[i]);
+      perLabel[i] = sequenceValuesAtIndex(labels[i].elements, remaining % size);
+      remaining = Math.floor(remaining / size);
+    }
+    return perLabel;
+  }
+  function sequenceValuesAtIndex(elements, index) {
+    const values = new Array(elements.length);
+    let remaining = index;
+    for (let i = elements.length - 1; i >= 0; i--) {
+      const size = elementExpansionSize(elements[i]);
+      values[i] = elementAtIndex(elements[i], remaining % size);
+      remaining = Math.floor(remaining / size);
+    }
+    return values;
+  }
+  function expandWithParts(ast, options) {
+    const maxExpansion = options?.maxExpansion ?? DEFAULT_MAX_EXPANSION;
+    if (maxExpansion > 0 && maxExpansion !== Infinity) {
+      const size = expansionSize(ast);
+      if (size > maxExpansion) {
+        throw new ExpansionError(
+          `Expression would expand to ${size.toLocaleString()} domains, which exceeds the limit of ${maxExpansion.toLocaleString()}`
+        );
+      }
+    }
+    const plan = buildPartPlan(ast);
+    const seen = /* @__PURE__ */ new Set();
+    const results = [];
+    for (const { domain, values } of enumerateWithValues(ast)) {
+      if (seen.has(domain)) continue;
+      seen.add(domain);
+      results.push({ domain, expression: 0, parts: toParts(plan, values) });
+    }
+    return results;
+  }
+  function expandDocumentWithParts(doc, options) {
+    const maxExpansion = options?.maxExpansion ?? DEFAULT_MAX_EXPANSION;
+    setVariables(doc.variables);
+    try {
+      if (maxExpansion > 0 && maxExpansion !== Infinity) {
+        const size = calcDocumentSize(doc);
+        if (size > maxExpansion) {
+          throw new ExpansionError(
+            `Document would expand to ${size.toLocaleString()} domains, which exceeds the limit of ${maxExpansion.toLocaleString()}`
+          );
+        }
+      }
+      const seen = /* @__PURE__ */ new Set();
+      const results = [];
+      for (let i = 0; i < doc.expressions.length; i++) {
+        const plan = buildPartPlan(doc.expressions[i]);
+        for (const { domain, values } of enumerateWithValues(doc.expressions[i])) {
+          if (seen.has(domain)) continue;
+          seen.add(domain);
+          results.push({ domain, expression: i, parts: toParts(plan, values) });
+        }
+      }
+      return results;
+    } finally {
+      clearVariables();
+    }
   }
   function expandLabel(label) {
     return expandSequence(label.elements);

@@ -27,9 +27,12 @@ export type {
 } from './types';
 
 export { parse, parseDocument, prepare, prepareDocument, ParseError } from './parser';
+export type { ParseOptions } from './parser';
 export {
   expand,
   expandDocument,
+  expandWithParts,
+  expandDocumentWithParts,
   preview,
   previewDocument,
   expansionSize,
@@ -38,7 +41,13 @@ export {
   clearVariables,
   ExpansionError,
 } from './expander';
-export type { ExpandOptions, PreviewResult } from './expander';
+export type {
+  ExpandOptions,
+  PreviewResult,
+  DomainPart,
+  PartsRow,
+  DomainWithParts,
+} from './expander';
 
 /**
  * Parse and expand a DDSL expression in one step.

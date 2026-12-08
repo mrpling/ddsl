@@ -410,4 +410,77 @@ describe('parser', () => {
       expect(() => parse('{smart{car,bike},fast{boat,plane}}.com')).not.toThrow();
     });
   });
+
+  describe('preserveVarRefs', () => {
+    const run = (src: string, preserve = true) => {
+      const { lines, lineNumbers } = prepareDocument(src);
+      return parseDocument(lines, lineNumbers, { preserveVarRefs: preserve });
+    };
+
+    it('substitutes variable text by default', () => {
+      const { lines } = prepareDocument('@adj = {fast,smart}\n@adj.com');
+      const doc = parseDocument(lines);
+      expect(doc.expressions[0].labels[0].elements[0].primary.type).toBe('alternation');
+    });
+
+    it('keeps variable references when asked', () => {
+      const doc = run('@adj = {fast,smart}\n@adj.com');
+      const primary = doc.expressions[0].labels[0].elements[0].primary;
+      expect(primary.type).toBe('varref');
+      expect(primary).toMatchObject({ name: 'adj' });
+    });
+
+    it('keeps references nested inside a variable definition', () => {
+      const doc = run('@b = {x,y}\n@c = {1,2}\n@a = @b@c\n@a.com');
+      expect(doc.variables[2].elements.map(e => e.primary.type)).toEqual(['varref', 'varref']);
+      expect(doc.expressions[0].labels[0].elements[0].primary.type).toBe('varref');
+    });
+
+    it('still rejects undefined variables', () => {
+      expect(() => run('@q.com')).toThrow(/Undefined variable @q/);
+    });
+
+    it('still rejects redefinition', () => {
+      expect(() => run('@a = x\n@a = y\n@a.com')).toThrow(/already defined/);
+    });
+
+    it('still rejects forward references', () => {
+      expect(() => run('@a = @b\n@b = x\n@a.com')).toThrow(/Undefined variable @b/);
+    });
+
+    describe('empty-label rule resolves through references', () => {
+      it('rejects an all-optional variable at the point of use', () => {
+        expect(() => run('@x = (a)?\n@x.com')).toThrow(
+          /Label must produce at least one character/,
+        );
+      });
+
+      it('accepts the definition on its own - it fails only when used', () => {
+        expect(() => run('@x = (a)?')).not.toThrow();
+      });
+
+      it('rejects through a chain of references', () => {
+        expect(() => run('@x = (a)?\n@y = @x\n@y.com')).toThrow(
+          /Label must produce at least one character/,
+        );
+      });
+
+      it('accepts an optional reference beside a non-optional element', () => {
+        expect(() => run('@x = (a)?\nb@x.com')).not.toThrow();
+      });
+
+      it('reports the same line and position as substituted mode', () => {
+        const grab = (preserve: boolean) => {
+          try {
+            run('@x = (a)?\n@x.com', preserve);
+          } catch (e) {
+            const err = e as ParseError;
+            return { line: err.line, position: err.position };
+          }
+          throw new Error('expected a ParseError');
+        };
+        expect(grab(true)).toEqual(grab(false));
+      });
+    });
+  });
 });

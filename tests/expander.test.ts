@@ -3,6 +3,8 @@ import { parse, parseDocument, prepareDocument } from '../src/parser';
 import {
   expand,
   expandDocument,
+  expandWithParts,
+  expandDocumentWithParts,
   preview,
   previewDocument,
   expansionSize,
@@ -607,6 +609,162 @@ describe('expander', () => {
       const a = ddsl('{fast,smart}{car,bike}.com');
       const b = ddsl('{fast,smart}{car,bike}.com');
       expect(a).toEqual(b);
+    });
+  });
+
+  describe('parts', () => {
+    const partsDoc = (src: string) => {
+      const { lines, lineNumbers } = prepareDocument(src);
+      return parseDocument(lines, lineNumbers, { preserveVarRefs: true });
+    };
+    const flat = (parts: { label: string; value: string }[]) =>
+      parts.map(p => `${p.label}=${p.value}`).join(' ');
+    const find = (rows: { domain: string }[], domain: string) =>
+      rows.find(r => r.domain === domain)!;
+
+    describe('what counts as a part', () => {
+      it('skips plain literals and numbers the rest from 1', () => {
+        const rows = expandWithParts(parse('get[0-9]{x}.com'));
+        expect(flat(find(rows, 'get7x.com').parts)).toBe('$1=7 $2=x');
+      });
+
+      it('numbers parts across dots, counting variable parts', () => {
+        const doc = partsDoc('@adj = {fast,smart}\n@nouns = {flow,hub}\n@adj@nouns[0-9].{com,ai}');
+        const rows = expandDocumentWithParts(doc);
+        expect(flat(find(rows, 'fastflow7.ai').parts)).toBe('@adj=fast @nouns=flow $3=7 $4=ai');
+      });
+
+      it('treats single-value elements as parts', () => {
+        const rows = expandWithParts(parse('{x}[a](ab).com'));
+        expect(flat(rows[0].parts)).toBe('$1=x $2=a $3=ab');
+      });
+
+      it('reports an absent optional as an empty value', () => {
+        const rows = expandWithParts(parse('{a,b}cars?.com'));
+        expect(flat(find(rows, 'a.com').parts)).toBe('$1=a $2=');
+        expect(flat(find(rows, 'acars.com').parts)).toBe('$1=a $2=cars');
+      });
+
+      it('reports a nested alternation as one part', () => {
+        const rows = expandWithParts(parse('{smart{car,bike},fast}.com'));
+        expect(flat(find(rows, 'smartcar.com').parts)).toBe('$1=smartcar');
+      });
+
+      it('reports a variable built from other variables as one part', () => {
+        const doc = partsDoc('@b = {x,y}\n@c = {1,2}\n@a = @b@c\n@a.com');
+        const rows = expandDocumentWithParts(doc);
+        expect(flat(find(rows, 'x1.com').parts)).toBe('@a=x1');
+      });
+
+      it('suffixes a repeated variable, leaving the first use bare', () => {
+        const rows = expandDocumentWithParts(partsDoc('@w = {a,b}\n@w-@w.com'));
+        expect(flat(find(rows, 'a-b.com').parts)).toBe('@w=a @w~2=b');
+      });
+    });
+
+    describe('deduplication', () => {
+      it('keeps the parts of the first occurrence', () => {
+        const rows = expandWithParts(parse('{a,ab}{bc,c}.com'));
+        expect(rows.map(r => r.domain)).toEqual(['abc.com', 'ac.com', 'abbc.com']);
+        expect(flat(find(rows, 'abc.com').parts)).toBe('$1=a $2=bc');
+      });
+
+      it('dedupes across a document and keeps the first expression', () => {
+        const rows = expandDocumentWithParts(partsDoc('{a,b}.com\n{a,c}.com'));
+        expect(rows.map(r => r.domain)).toEqual(['a.com', 'b.com', 'c.com']);
+        expect(find(rows, 'a.com').expression).toBe(0);
+        expect(find(rows, 'c.com').expression).toBe(1);
+      });
+    });
+
+    describe('expression index', () => {
+      it('is 0 for a single expression', () => {
+        expect(expandWithParts(parse('{a,b}.com')).every(r => r.expression === 0)).toBe(true);
+      });
+
+      it('identifies the document line', () => {
+        const rows = expandDocumentWithParts(partsDoc('@t = {com,net}\nx[0-9].@t\ny[0-9].@t'));
+        expect(find(rows, 'y1.com').expression).toBe(1);
+        expect(flat(find(rows, 'y1.com').parts)).toBe('$1=1 @t=com');
+      });
+    });
+
+    describe('preview', () => {
+      it('is absent unless asked for', () => {
+        expect(preview(parse('[a-z]{2}.com'), 3).parts).toBeUndefined();
+        expect(previewDocument(parseDocument(['{a,b}.com']), 3).parts).toBeUndefined();
+      });
+
+      it('aligns parts with domains', () => {
+        const r = preview(parse('[a-z]{2}[0-9].com'), 5, { parts: true });
+        expect(r.parts).toHaveLength(r.domains.length);
+        r.domains.forEach((d, i) => {
+          expect(d).toBe(`${r.parts![i].parts[0].value}${r.parts![i].parts[1].value}.com`);
+        });
+      });
+
+      it('aligns parts when paginating with offset', () => {
+        const r = preview(parse('[a-z]{2}.com'), 3, { offset: 5, parts: true });
+        expect(r.domains).toHaveLength(3);
+        r.domains.forEach((d, i) => {
+          expect(d).toBe(`${r.parts![i].parts[0].value}.com`);
+        });
+      });
+
+      it('aligns parts when sampling with a seed', () => {
+        const r = preview(parse('[a-z]{2}[0-9].com'), 4, { seed: 42, parts: true });
+        expect(r.parts).toHaveLength(r.domains.length);
+        r.domains.forEach((d, i) => {
+          const [a, b] = r.parts![i].parts;
+          expect(d).toBe(`${a.value}${b.value}.com`);
+        });
+      });
+
+      it('aligns parts across a document with seed and offset', () => {
+        const doc = partsDoc('@t = {com,net}\nx[a-z]{2}.@t\ny[a-z]{2}.@t');
+        const r = previewDocument(doc, 4, { seed: 7, offset: 2, parts: true });
+        expect(r.parts).toHaveLength(r.domains.length);
+        r.domains.forEach((d, i) => {
+          const row = r.parts![i];
+          const [cls, tld] = row.parts;
+          expect(d).toBe(`${row.expression === 0 ? 'x' : 'y'}${cls.value}.${tld.value}`);
+        });
+      });
+    });
+
+    describe('parity between the two code paths', () => {
+      const key = (domain: string, parts: { label: string; value: string }[]) =>
+        `${domain}|${flat(parts)}`;
+
+      it.each([
+        '[a-z]{2}[0-9].{com,net}',
+        '{smart{car,bike},fast{boat,plane}}[0-9].ai',
+        '{a,b}cars?.com',
+        '(ab){1,2}[0-9].io',
+      ])('cartesian and index decode agree for %s', pattern => {
+        const ast = parse(pattern);
+        const total = expansionSize(ast);
+        const cartesian = expandWithParts(ast, { maxExpansion: Infinity });
+        const indexed = preview(ast, total, { offset: 1, parts: true, maxExpansion: Infinity });
+
+        expect(indexed.domains.map((d, i) => key(d, indexed.parts![i].parts))).toEqual(
+          cartesian.slice(1).map(r => key(r.domain, r.parts)),
+        );
+      });
+    });
+
+    describe('limits', () => {
+      it('respects maxExpansion', () => {
+        expect(() => expandWithParts(parse('[a-z]{3}.com'), { maxExpansion: 100 })).toThrow(
+          ExpansionError,
+        );
+      });
+
+      it('respects maxExpansion for documents', () => {
+        expect(() =>
+          expandDocumentWithParts(parseDocument(['[a-z]{3}.com']), { maxExpansion: 100 }),
+        ).toThrow(ExpansionError);
+      });
     });
   });
 });

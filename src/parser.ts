@@ -37,6 +37,15 @@ export class ParseError extends Error {
   }
 }
 
+/** Options for document parsing. */
+export interface ParseOptions {
+  /**
+   * Keep variable references as VarRefNode instead of substituting their text
+   * before parsing. Off by default, so existing callers get an identical AST.
+   */
+  preserveVarRefs?: boolean;
+}
+
 const LETTER = /^[a-z]$/;
 const DIGIT = /^[0-9]$/;
 
@@ -136,17 +145,27 @@ export function prepareDocument(input: string): { lines: string[]; lineNumbers: 
 /**
  * Check if a label can produce empty strings (for validation).
  */
-function canProduceEmpty(elements: ElementNode[]): boolean {
+function canProduceEmpty(
+  elements: ElementNode[],
+  varElements: Map<string, ElementNode[]>,
+): boolean {
   return elements.every(el => {
     if (el.optional) return true;
     const p = el.primary;
     if (p.type === 'charclass' && p.repetitionMin === 0) return true;
     if (p.type === 'group') {
       if (p.repetitionMin === 0) return true;
-      return canProduceEmpty(p.elements);
+      return canProduceEmpty(p.elements, varElements);
     }
     if (p.type === 'alternation') {
-      return p.options.some(opt => canProduceEmpty(opt));
+      return p.options.some(opt => canProduceEmpty(opt, varElements));
+    }
+    if (p.type === 'varref') {
+      // With preserveVarRefs the label holds a reference, not the substituted
+      // text, so resolve it or the empty-label rule silently stops applying.
+      // Definitions always precede uses, so this terminates.
+      const target = varElements.get(p.name);
+      return target !== undefined && canProduceEmpty(target, varElements);
     }
     return false;
   });
@@ -195,10 +214,17 @@ function substituteVariables(line: string, varStrings: Map<string, string>): str
  * @param lineNumbers - Optional source line numbers parallel to lines (from prepareDocument).
  *   When provided, ParseError.line will reflect the original source line number.
  */
-export function parseDocument(lines: string[], lineNumbers?: number[]): DocumentNode {
+export function parseDocument(
+  lines: string[],
+  lineNumbers?: number[],
+  options?: ParseOptions,
+): DocumentNode {
+  const preserve = options?.preserveVarRefs === true;
   const variables: VariableDefNode[] = [];
   const expressions: DomainNode[] = [];
   const varStrings = new Map<string, string>();
+  // Only populated when preserving references: name -> parsed definition.
+  const varElements = new Map<string, ElementNode[]>();
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -213,8 +239,8 @@ export function parseDocument(lines: string[], lineNumbers?: number[]): Document
         if (eqIdx === -1) {
           // Expression starting with a variable reference - substitution may shift
           // positions, so offset stays 0 (best effort).
-          const substituted = substituteVariables(line, varStrings);
-          const domain = parseExpression(substituted, new Map());
+          const source = preserve ? line : substituteVariables(line, varStrings);
+          const domain = parseExpression(source, varElements);
           expressions.push(domain);
         } else {
           const name = line.slice(1, eqIdx).trim().toLowerCase();
@@ -235,22 +261,26 @@ export function parseDocument(lines: string[], lineNumbers?: number[]): Document
             throw new ParseError(`Variable @${name} is already defined`, 0);
           }
 
-          const substituted = substituteVariables(value, varStrings);
-          if (substituted.length === 0) {
+          const source = preserve ? value : substituteVariables(value, varStrings);
+          if (source.length === 0) {
             throw new ParseError('Empty variable definition', 0);
           }
 
-          // Parse the value as a sequence (after textual substitution)
-          const elements = parseSequenceString(substituted, new Map());
+          // Parse the value as a sequence (after textual substitution, or with
+          // references intact when preserving them).
+          const elements = parseSequenceString(source, varElements);
 
-          varStrings.set(name, substituted);
+          varStrings.set(name, source);
+          if (preserve) {
+            varElements.set(name, elements);
+          }
           variables.push({ type: 'vardef', name, elements });
         }
       } else {
         // Expression - no offset needed when there are no variable references
-        // (substituted === line). With substitution, positions are best effort.
-        const substituted = substituteVariables(line, varStrings);
-        const domain = parseExpression(substituted, new Map());
+        // (source === line). With substitution, positions are best effort.
+        const source = preserve ? line : substituteVariables(line, varStrings);
+        const domain = parseExpression(source, varElements);
         expressions.push(domain);
       }
     } catch (e) {
@@ -700,7 +730,7 @@ function parseExpression(input: string, varMap: Map<string, ElementNode[]>): Dom
       throw new ParseError('Empty label', startPos);
     }
 
-    if (canProduceEmpty(elements)) {
+    if (canProduceEmpty(elements, varMap)) {
       throw new ParseError(
         'Label must produce at least one character in every expansion branch',
         startPos,

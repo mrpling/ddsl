@@ -1,6 +1,22 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## - 2026-12-08 - v0.5.0
+- Parts reporting: `expandWithParts` and `expandDocumentWithParts`, plus a `parts` option on
+  `preview` and `previewDocument`, report which value each part of a pattern contributed to
+  each domain. Parts are labelled `$1`, `$2`, ... by position, or `@name` for a variable
+  reference (`@name~2` on reuse). Duplicates dedupe as before, with the first occurrence's
+  parts reported.
+- `parseDocument` accepts `{ preserveVarRefs: true }`, keeping variable references in the AST
+  instead of substituting their text before parsing. Off by default, so the AST is unchanged
+  for existing callers.
+- Fixed: the empty-label rule now resolves variable references, so an all-optional variable is
+  still rejected at the point of use when references are preserved.
+- Expansion-size calculations are memoised per AST node, and index decoding no longer
+  allocates a sizes array and a suffix-product array per call, making index-based previews
+  (`offset`/`seed` paging) 1.3-1.6x faster.
+- No language changes. The spec version is bumped for lockstep only.
+
 ## - 2026-08-05 - v0.4.3
 - Hyphens not allowed at the beginning or end of variables
 
