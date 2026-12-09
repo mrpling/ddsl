@@ -58,6 +58,17 @@ function partsWanted() {
   return partsToggle.checked;
 }
 
+const STALE_BUNDLE_MESSAGE =
+  'This page loaded an older DDSL bundle that has no parts support. ' +
+  'Hard-reload (Ctrl+Shift+R, or Cmd+Shift+R on a Mac) to pick up the current index.global.js.';
+
+// An older bundle ignores the `parts` option and returns no parts, which would
+// otherwise look like nothing happening at all.
+function partsSupported() {
+  return typeof DDSL.expandWithParts === 'function'
+    && typeof DDSL.expandDocumentWithParts === 'function';
+}
+
 function updateSeedState() {
   const on = sampleToggle.checked;
   seedInput.disabled = !on;
@@ -69,6 +80,11 @@ updateSeedState();
 
 // Parts change how the document is parsed, so re-run rather than reusing the AST.
 partsToggle.addEventListener('change', () => {
+  if (partsToggle.checked && !partsSupported()) {
+    partsToggle.checked = false;
+    showError(STALE_BUNDLE_MESSAGE);
+    return;
+  }
   if (textarea.value.trim()) {
     check();
   } else {
@@ -240,6 +256,11 @@ function runCheck() {
       ? DDSL.previewDocument(doc, limit, previewOpts)
       : DDSL.preview(ast, limit, previewOpts);
 
+    if (partsWanted() && !result.parts) {
+      showError(STALE_BUNDLE_MESSAGE);
+      return;
+    }
+
     setPartsRows(result.parts, result.domains);
     displayResults(result.domains, result.total, limit, result.seed, currentOffset);
     updatePagination(result.truncated);
@@ -310,6 +331,10 @@ function expandAll(bypassLimit = false) {
     }
 
     let domains;
+    if (partsWanted() && !partsSupported()) {
+      showError(STALE_BUNDLE_MESSAGE);
+      return;
+    }
     if (partsWanted()) {
       const rows = parsed.mode === 'document'
         ? DDSL.expandDocumentWithParts(parsed.doc, { maxExpansion: Infinity })
