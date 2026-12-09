@@ -15,7 +15,7 @@ All notable changes to this project will be documented in this file.
 - Expansion-size calculations are memoised per AST node, and index decoding no longer
   allocates a sizes array and a suffix-product array per call, making index-based previews
   (`offset`/`seed` paging) 1.3-1.6x faster.
-- No language changes. The spec version is bumped for lockstep only.
+- No language changes. 
 
 ## - 2026-08-05 - v0.4.3
 - Hyphens not allowed at the beginning or end of variables
